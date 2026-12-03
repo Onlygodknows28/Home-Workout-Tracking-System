@@ -969,7 +969,7 @@ Return ONLY valid JSON with this exact schema:
     );
 
     return {
-      title: '⚡ Bài Tập Bổ Trợ: Đốt Cháy Cơ Lõi & Giãn Cơ Phục Hồi',
+      title: 'Bài Tập Bổ Trợ: Đốt Cháy Cơ Lõi & Giãn Cơ Phục Hồi',
       strategy: 'WARM_COLLABORATIVE_FILTERING',
       adaptationType: 'PROGRESSION',
       aiExplanation:
@@ -1247,10 +1247,10 @@ Ask me anything about:
   private getWorkoutTitle(goal: string, adaptation: string): string {
     const prefix =
       adaptation === 'PROGRESSION'
-        ? '⚡ Tăng Tốc: '
+        ? 'Tăng Tốc: '
         : adaptation === 'REGRESSION'
-          ? '🛡️ Phục Hồi & Kiểm Soát: '
-          : '🔥 Giáo Án Thể Lực: ';
+          ? 'Phục Hồi & Kiểm Soát: '
+          : 'Giáo Án Thể Lực: ';
 
     switch (goal) {
       case 'FAT_LOSS':

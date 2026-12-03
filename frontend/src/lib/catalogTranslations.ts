@@ -103,6 +103,10 @@ export function getShopItemDesc(item: { id?: string; description?: string }, lan
   return cleanParentheses(item.description || '');
 }
 
+function stripLeadingEmojis(text: string): string {
+  return text.replace(/^[\p{Emoji_Presentation}\p{Extended_Pictographic}\uFE0F\u200D\s]+/gu, '').trim();
+}
+
 export function getExerciseName(
   exercise: { id?: string; slug?: string; name?: string } | null | undefined,
   language: Language,
@@ -111,23 +115,23 @@ export function getExerciseName(
   const slugOrId = exercise.slug || (exercise.id?.replace(/^ex-/, '')) || '';
   const mapped = EXERCISES_I18N[slugOrId] || (exercise.id ? EXERCISES_I18N[exercise.id] : undefined);
   if (mapped) {
-    return mapped[language] || mapped.vi;
+    return stripLeadingEmojis(mapped[language] || mapped.vi);
   }
-  return cleanParentheses(exercise.name || '');
+  return stripLeadingEmojis(cleanParentheses(exercise.name || ''));
 }
 
 export function getWorkoutPlanTitle(title: string | undefined, language: Language): string {
   if (!title) return '';
-  const cleaned = cleanParentheses(title);
+  const cleaned = stripLeadingEmojis(cleanParentheses(title));
   if (language === 'vi') return cleaned;
 
   const translatePrefix = (str: string) =>
     str
-      .replace(/^(⚡\s*)?Tăng Tốc:\s*/i, '⚡ Accelerated: ')
-      .replace(/^(🛡️\s*)?Phục Hồi & Kiểm Soát:\s*/i, '🛡️ Recovery & Control: ')
-      .replace(/^(🔥\s*)?Giáo Án Thể Lực:\s*/i, '🔥 Fitness Routine: ')
-      .replace(/^(🔥\s*)?Giáo Án Khởi Đầu:\s*/i, '🔥 Baseline Routine: ')
-      .replace(/^(⚡\s*)?Bài Tập Bổ Trợ:\s*/i, '⚡ Auxiliary Finisher: ');
+      .replace(/^Tăng Tốc:\s*/i, 'Accelerated: ')
+      .replace(/^Phục Hồi & Kiểm Soát:\s*/i, 'Recovery & Control: ')
+      .replace(/^Giáo Án Thể Lực:\s*/i, 'Fitness Routine: ')
+      .replace(/^Giáo Án Khởi Đầu:\s*/i, 'Baseline Routine: ')
+      .replace(/^Bài Tập Bổ Trợ:\s*/i, 'Auxiliary Finisher: ');
 
   if (cleaned.includes('Đốt Mỡ Toàn Thân')) {
     return translatePrefix(cleaned.replace('Đốt Mỡ Toàn Thân', 'Full-Body Calorie Burn'));
