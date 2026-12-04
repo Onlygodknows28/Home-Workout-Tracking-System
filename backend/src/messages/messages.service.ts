@@ -158,40 +158,155 @@ export class MessagesService {
   }
 
   /**
-   * Fetches the 1-1 message history between userId and partnerId and marks incoming messages read.
+   * Fetches paginated 1-1 message history between userId and partnerId (newest 20 by default),
+   * supports loading older messages via `before` cursor and delta polling via `after` timestamp.
    */
-  async getConversation(userId: string, partnerId: string) {
+  async getConversation(
+    userId: string,
+    partnerId: string,
+    options?: { limit?: number; before?: string; after?: string },
+  ) {
     if (userId === partnerId) {
       throw new BadRequestException('Không thể mở hội thoại với chính mình.');
     }
 
-    const [partner, messages] = await Promise.all([
-      this.prisma.user.findUnique({
-        where: { id: partnerId },
-        select: {
-          id: true,
-          email: true,
-          name: true,
-          avatar: true,
-          level: true,
-          currentStreak: true,
-          profile: {
-            select: {
-              fitnessLevel: true,
-              primaryGoal: true,
-            },
+    const safeLimit = Math.min(Math.max(options?.limit ?? 20, 1), 50);
+    const baseWhere = {
+      OR: [
+        { senderId: userId, receiverId: partnerId },
+        { senderId: partnerId, receiverId: userId },
+      ],
+    };
+
+    const partnerPromise = this.prisma.user.findUnique({
+      where: { id: partnerId },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        avatar: true,
+        level: true,
+        currentStreak: true,
+        profile: {
+          select: {
+            fitnessLevel: true,
+            primaryGoal: true,
           },
         },
-      }),
-      this.prisma.directMessage.findMany({
-        where: {
-          OR: [
-            { senderId: userId, receiverId: partnerId },
-            { senderId: partnerId, receiverId: userId },
-          ],
+      },
+    });
+
+    // Mode 1: Delta Polling (fetch only messages newer than `after`)
+    if (options?.after) {
+      const afterDate = new Date(options.after);
+      if (Number.isNaN(afterDate.getTime())) {
+        throw new BadRequestException('Tham số after không hợp lệ.');
+      }
+
+      const [partner, deltaMessages, latestReadByPartner] = await Promise.all([
+        partnerPromise,
+        this.prisma.directMessage.findMany({
+          where: {
+            ...baseWhere,
+            createdAt: { gt: afterDate },
+          },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          take: 50,
+        }),
+        this.prisma.directMessage.findFirst({
+          where: {
+            senderId: userId,
+            receiverId: partnerId,
+            isRead: true,
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
+        }),
+      ]);
+
+      if (!partner) {
+        throw new NotFoundException('Không tìm thấy người dùng.');
+      }
+
+      const hasUnread = deltaMessages.some((m) => m.senderId === partnerId && !m.isRead);
+      if (hasUnread) {
+        await this.prisma.directMessage.updateMany({
+          where: {
+            senderId: partnerId,
+            receiverId: userId,
+            isRead: false,
+          },
+          data: { isRead: true },
+        });
+        this.prisma.notification
+          .updateMany({
+            where: {
+              userId,
+              type: 'MESSAGE',
+              link: `/messages?user=${partnerId}`,
+              isRead: false,
+            },
+            data: { isRead: true },
+          })
+          .catch(() => {});
+      }
+
+      return {
+        partner: {
+          userId: partner.id,
+          name: partner.name || partner.email.split('@')[0],
+          avatar:
+            partner.avatar ||
+            `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(
+              partner.name || partner.email,
+            )}`,
+          level: partner.level || 1,
+          currentStreak: partner.currentStreak || 0,
+          fitnessLevel: partner.profile?.fitnessLevel || 'BEGINNER',
+          primaryGoal: partner.profile?.primaryGoal || 'GENERAL_FITNESS',
         },
-        orderBy: { createdAt: 'asc' },
-        take: 100,
+        messages: deltaMessages.map((m) => ({
+          id: m.id,
+          senderId: m.senderId,
+          receiverId: m.receiverId,
+          content: m.content,
+          isRead: m.senderId === partnerId ? true : m.isRead,
+          createdAt: m.createdAt.toISOString(),
+          fromMe: m.senderId === userId,
+        })),
+        hasMore: false,
+        readUpTo: latestReadByPartner ? latestReadByPartner.createdAt.toISOString() : null,
+      };
+    }
+
+    // Mode 2: Initial load (latest N) or Load Older (`before` cursor)
+    let beforeDate: Date | null = null;
+    if (options?.before) {
+      const parsedDate = new Date(options.before);
+      if (!Number.isNaN(parsedDate.getTime())) {
+        beforeDate = parsedDate;
+      } else {
+        const cursorMsg = await this.prisma.directMessage.findUnique({
+          where: { id: options.before },
+          select: { createdAt: true },
+        });
+        if (cursorMsg) {
+          beforeDate = cursorMsg.createdAt;
+        }
+      }
+    }
+
+    const [partner, descMessages] = await Promise.all([
+      partnerPromise,
+      this.prisma.directMessage.findMany({
+        where: beforeDate
+          ? {
+              ...baseWhere,
+              createdAt: { lt: beforeDate },
+            }
+          : baseWhere,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: safeLimit + 1,
       }),
     ]);
 
@@ -199,31 +314,37 @@ export class MessagesService {
       throw new NotFoundException('Không tìm thấy người dùng.');
     }
 
-    // Mark unread messages sent by partner to current user as read
-    const hasUnread = messages.some((m) => m.senderId === partnerId && !m.isRead);
-    if (hasUnread) {
-      await this.prisma.directMessage.updateMany({
-        where: {
-          senderId: partnerId,
-          receiverId: userId,
-          isRead: false,
-        },
-        data: { isRead: true },
-      });
-    }
+    const hasMore = descMessages.length > safeLimit;
+    const sliced = hasMore ? descMessages.slice(0, safeLimit) : descMessages;
+    const messages = sliced.reverse();
 
-    // Also clear any unread in-app MESSAGE notification from this partner
-    this.prisma.notification
-      .updateMany({
-        where: {
-          userId,
-          type: 'MESSAGE',
-          link: `/messages?user=${partnerId}`,
-          isRead: false,
-        },
-        data: { isRead: true },
-      })
-      .catch(() => {});
+    // Mark unread messages sent by partner to current user as read (skip on older-page loads unless needed)
+    if (!beforeDate) {
+      const hasUnread = messages.some((m) => m.senderId === partnerId && !m.isRead);
+      if (hasUnread) {
+        await this.prisma.directMessage.updateMany({
+          where: {
+            senderId: partnerId,
+            receiverId: userId,
+            isRead: false,
+          },
+          data: { isRead: true },
+        });
+      }
+
+      // Also clear any unread in-app MESSAGE notification from this partner
+      this.prisma.notification
+        .updateMany({
+          where: {
+            userId,
+            type: 'MESSAGE',
+            link: `/messages?user=${partnerId}`,
+            isRead: false,
+          },
+          data: { isRead: true },
+        })
+        .catch(() => {});
+    }
 
     return {
       partner: {
@@ -248,6 +369,8 @@ export class MessagesService {
         createdAt: m.createdAt.toISOString(),
         fromMe: m.senderId === userId,
       })),
+      hasMore,
+      readUpTo: null,
     };
   }
 

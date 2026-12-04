@@ -308,10 +308,21 @@ export class ApiClient {
     return this.request<{ contacts: any[]; totalUnread: number }>('/messages/contacts');
   }
 
-  static async getConversation(partnerId: string) {
-    return this.request<{ partner: any; messages: any[] }>(
-      `/messages/conversation/${partnerId}`,
-    );
+  static async getConversation(
+    partnerId: string,
+    params?: { limit?: number; before?: string; after?: string },
+  ) {
+    const query = new URLSearchParams();
+    if (params?.limit) query.set('limit', String(params.limit));
+    if (params?.before) query.set('before', params.before);
+    if (params?.after) query.set('after', params.after);
+    const qs = query.toString();
+    return this.request<{
+      partner: any;
+      messages: any[];
+      hasMore?: boolean;
+      readUpTo?: string | null;
+    }>(`/messages/conversation/${partnerId}${qs ? `?${qs}` : ''}`);
   }
 
   static async sendDirectMessage(partnerId: string, content: string) {

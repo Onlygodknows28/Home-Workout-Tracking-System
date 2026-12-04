@@ -11,15 +11,19 @@ import {
   getGoalLabel,
 } from '../../lib/catalogTranslations';
 import {
+  ArrowDown,
   ArrowLeft,
   Check,
   CheckCheck,
+  ChevronUp,
   Flame,
   MessageSquare,
   Search,
   Send,
   Users,
 } from 'lucide-react';
+
+const MESSAGE_PAGE_SIZE = 20;
 
 interface ContactItem {
   userId: string;
@@ -81,14 +85,40 @@ function MessagesContent() {
   const [selectedUserId, setSelectedUserId] = useState<string | null>(initialUserParam);
   const [activePartner, setActivePartner] = useState<ContactItem | null>(null);
   const [messages, setMessages] = useState<DirectMessageItem[]>([]);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const [showScrollBottomPill, setShowScrollBottomPill] = useState(false);
+
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [isContactsLoading, setIsContactsLoading] = useState(true);
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [mobileShowChat, setMobileShowChat] = useState(Boolean(initialUserParam));
 
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const lastMessageCountRef = useRef<number>(0);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  const activeUserIdRef = useRef<string | null>(selectedUserId);
+  const latestServerTimestampRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeUserIdRef.current = selectedUserId;
+  }, [selectedUserId]);
+
+  const isNearBottom = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }, []);
+
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    setShowScrollBottomPill(false);
+  }, []);
 
   const loadContacts = useCallback(
     async (silent = false) => {
@@ -115,25 +145,141 @@ function MessagesContent() {
     [isAuthenticated, initialUserParam],
   );
 
-  const loadConversation = useCallback(
-    async (partnerId: string, silent = false) => {
+  // Initial load of latest 20 messages when switching conversation
+  const loadInitialConversation = useCallback(
+    async (partnerId: string) => {
       if (!isAuthenticated || !partnerId) return;
-      if (!silent) setIsChatLoading(true);
+      setIsChatLoading(true);
+      setHasMoreOlder(false);
+      setShowScrollBottomPill(false);
+      latestServerTimestampRef.current = null;
+
       try {
-        const res = await ApiClient.getConversation(partnerId);
-        if (res) {
-          setMessages(res.messages || []);
-          setContacts((prev) =>
-            prev.map((c) => (c.userId === partnerId ? { ...c, unreadCount: 0 } : c)),
-          );
+        const res = await ApiClient.getConversation(partnerId, { limit: MESSAGE_PAGE_SIZE });
+        if (activeUserIdRef.current !== partnerId || !res) return;
+
+        const list: DirectMessageItem[] = res.messages || [];
+        setMessages(list);
+        setHasMoreOlder(Boolean(res.hasMore));
+        if (list.length > 0) {
+          latestServerTimestampRef.current = list[list.length - 1].createdAt;
+        }
+
+        setContacts((prev) =>
+          prev.map((c) => (c.userId === partnerId ? { ...c, unreadCount: 0 } : c)),
+        );
+
+        requestAnimationFrame(() => {
+          scrollToBottom(false);
+        });
+      } catch {
+        // ignore transient errors
+      } finally {
+        if (activeUserIdRef.current === partnerId) {
+          setIsChatLoading(false);
+        }
+      }
+    },
+    [isAuthenticated, scrollToBottom],
+  );
+
+  // Load 20 older messages when scrolling to top or clicking Load Older
+  const loadOlderMessages = useCallback(async () => {
+    const partnerId = activeUserIdRef.current;
+    if (!isAuthenticated || !partnerId || !hasMoreOlder || isLoadingOlder || messages.length === 0) {
+      return;
+    }
+
+    const oldestMsg = messages.find((m) => !m.isOptimistic);
+    if (!oldestMsg) return;
+
+    const el = messagesContainerRef.current;
+    const prevScrollHeight = el ? el.scrollHeight : 0;
+    const prevScrollTop = el ? el.scrollTop : 0;
+
+    setIsLoadingOlder(true);
+    try {
+      const res = await ApiClient.getConversation(partnerId, {
+        limit: MESSAGE_PAGE_SIZE,
+        before: oldestMsg.createdAt,
+      });
+      if (activeUserIdRef.current !== partnerId || !res) return;
+
+      const older: DirectMessageItem[] = res.messages || [];
+      setHasMoreOlder(Boolean(res.hasMore));
+
+      if (older.length > 0) {
+        setMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const uniqueOlder = older.filter((m) => !existingIds.has(m.id));
+          return [...uniqueOlder, ...prev];
+        });
+
+        requestAnimationFrame(() => {
+          const container = messagesContainerRef.current;
+          if (container) {
+            container.scrollTop = container.scrollHeight - prevScrollHeight + prevScrollTop;
+          }
+        });
+      }
+    } catch {
+      // ignore transient errors
+    } finally {
+      setIsLoadingOlder(false);
+    }
+  }, [isAuthenticated, hasMoreOlder, isLoadingOlder, messages]);
+
+  // Delta polling: fetch only new messages after latestServerTimestampRef
+  const pollDeltaMessages = useCallback(
+    async (partnerId: string) => {
+      if (!isAuthenticated || !partnerId || isChatLoading) return;
+      const afterTs = latestServerTimestampRef.current;
+
+      try {
+        const res = afterTs
+          ? await ApiClient.getConversation(partnerId, { after: afterTs })
+          : await ApiClient.getConversation(partnerId, { limit: MESSAGE_PAGE_SIZE });
+
+        if (activeUserIdRef.current !== partnerId || !res) return;
+
+        const incoming: DirectMessageItem[] = res.messages || [];
+        const readUpTo = res.readUpTo;
+        const wasNearBottom = isNearBottom();
+
+        if (incoming.length > 0) {
+          latestServerTimestampRef.current = incoming[incoming.length - 1].createdAt;
+        }
+
+        if (incoming.length > 0 || readUpTo) {
+          setMessages((prev) => {
+            const existingIds = new Set(prev.map((m) => m.id));
+            const newItems = incoming.filter((m) => !existingIds.has(m.id));
+            const updatedPrev = readUpTo
+              ? prev.map((m) =>
+                  m.fromMe && !m.isRead && m.createdAt <= readUpTo ? { ...m, isRead: true } : m,
+                )
+              : prev;
+            if (newItems.length === 0) return updatedPrev;
+            return [...updatedPrev, ...newItems];
+          });
+
+          if (incoming.length > 0) {
+            setContacts((prev) =>
+              prev.map((c) => (c.userId === partnerId ? { ...c, unreadCount: 0 } : c)),
+            );
+
+            if (wasNearBottom) {
+              requestAnimationFrame(() => scrollToBottom(true));
+            } else if (incoming.some((m) => !m.fromMe)) {
+              setShowScrollBottomPill(true);
+            }
+          }
         }
       } catch {
         // ignore transient polling errors
-      } finally {
-        if (!silent) setIsChatLoading(false);
       }
     },
-    [isAuthenticated],
+    [isAuthenticated, isChatLoading, isNearBottom, scrollToBottom],
   );
 
   // Auth guard & initial contacts load
@@ -148,13 +294,13 @@ function MessagesContent() {
     }
   }, [isAuthenticated, isLoading, isAuthReady, router, loadContacts]);
 
-  // Sync selected partner metadata & load conversation
+  // Sync selected partner metadata & load initial 20 messages
   useEffect(() => {
     if (!selectedUserId || !isAuthenticated) return;
     const found = contacts.find((c) => c.userId === selectedUserId) || null;
     if (found) setActivePartner(found);
-    loadConversation(selectedUserId, false);
-  }, [selectedUserId, isAuthenticated, loadConversation]);
+    loadInitialConversation(selectedUserId);
+  }, [selectedUserId, isAuthenticated, loadInitialConversation]);
 
   // Keep activePartner updated when contacts refresh
   useEffect(() => {
@@ -163,7 +309,7 @@ function MessagesContent() {
     if (found) setActivePartner(found);
   }, [contacts, selectedUserId]);
 
-  // Smart visibility-aware 3-second polling (Method A: REST + Smart Polling + FCM Push)
+  // Smart visibility-aware 3-second Delta Polling
   useEffect(() => {
     if (!isAuthenticated) return;
 
@@ -171,7 +317,7 @@ function MessagesContent() {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       loadContacts(true);
       if (selectedUserId) {
-        loadConversation(selectedUserId, true);
+        pollDeltaMessages(selectedUserId);
       }
     };
 
@@ -185,15 +331,18 @@ function MessagesContent() {
       clearInterval(interval);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [isAuthenticated, selectedUserId, loadContacts, loadConversation]);
+  }, [isAuthenticated, selectedUserId, loadContacts, pollDeltaMessages]);
 
-  // Auto-scroll to newest message when count increases
-  useEffect(() => {
-    if (messages.length !== lastMessageCountRef.current) {
-      lastMessageCountRef.current = messages.length;
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  const handleMessagesScroll = () => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    if (el.scrollTop < 48 && hasMoreOlder && !isLoadingOlder) {
+      loadOlderMessages();
     }
-  }, [messages.length]);
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 100 && showScrollBottomPill) {
+      setShowScrollBottomPill(false);
+    }
+  };
 
   const handleSelectContact = (contact: ContactItem) => {
     setSelectedUserId(contact.userId);
@@ -237,9 +386,11 @@ function MessagesContent() {
           : c,
       ),
     );
+    requestAnimationFrame(() => scrollToBottom(true));
 
     try {
       const saved = await ApiClient.sendDirectMessage(selectedUserId, content);
+      latestServerTimestampRef.current = saved.createdAt;
       setMessages((prev) => prev.map((m) => (m.id === tempId ? saved : m)));
       loadContacts(true);
     } catch {
@@ -280,9 +431,9 @@ function MessagesContent() {
   }
 
   return (
-    <div className="max-w-[1220px] mx-auto px-4 sm:px-8 py-6 space-y-5">
-      {/* Open-Canvas Header */}
-      <div className="pb-4 border-b border-[#D6D6D2] flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+    <div className="max-w-[1220px] mx-auto px-4 sm:px-8 py-4 sm:py-5 h-[calc(100dvh-9.5rem)] md:h-[calc(100dvh-4.5rem)] flex flex-col gap-4 overflow-hidden">
+      {/* Open-Canvas Header (Fixed at top, never scrolls away) */}
+      <div className="shrink-0 pb-3.5 border-b border-[#D6D6D2] flex flex-col sm:flex-row sm:items-end justify-between gap-2">
         <div>
           <span className="text-xs font-bold uppercase tracking-widest text-[#C42126] flex items-center gap-1.5">
             <MessageSquare className="w-3.5 h-3.5" />
@@ -292,7 +443,7 @@ function MessagesContent() {
                 : 'COMMUNITY & BUDDY DIRECT CHAT'}
             </span>
           </span>
-          <h1 className="font-display text-[38px] sm:text-[44px] font-extrabold text-[#333333] leading-none mt-1 uppercase">
+          <h1 className="font-display text-[32px] sm:text-[40px] font-extrabold text-[#333333] leading-none mt-1 uppercase">
             {language === 'vi' ? 'TIN NHẮN TRỰC TIẾP' : 'DIRECT MESSAGES'}
           </h1>
         </div>
@@ -302,16 +453,16 @@ function MessagesContent() {
         </span>
       </div>
 
-      {/* Main 12-Column Single-Layer Bento Chat Workspace */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+      {/* Main 12-Column Viewport-Locked Bento Chat Workspace */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-5 overflow-hidden">
         {/* LEFT 4 COLS: Contacts & Conversations Roster */}
         <div
-          className={`lg:col-span-4 bento-tile p-4 sm:p-5 flex flex-col gap-3.5 ${
+          className={`lg:col-span-4 bento-tile p-4 sm:p-5 flex flex-col gap-3.5 min-h-0 h-full overflow-hidden ${
             mobileShowChat ? 'hidden lg:flex' : 'flex'
           }`}
         >
           {/* Search Input */}
-          <div className="relative">
+          <div className="relative shrink-0">
             <Search className="w-4 h-4 text-[#5C5C5C] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
@@ -324,8 +475,8 @@ function MessagesContent() {
             />
           </div>
 
-          {/* Scrollable Contact List */}
-          <div className="flex-1 max-h-[500px] overflow-y-auto pr-1 divide-y divide-[#D6D6D2] exercise-scroll">
+          {/* Independently Scrollable Contact List */}
+          <div className="flex-1 min-h-0 overflow-y-auto pr-1 divide-y divide-[#D6D6D2] exercise-scroll">
             {filteredContacts.map((contact) => {
               const isSelected = contact.userId === selectedUserId;
               return (
@@ -403,16 +554,16 @@ function MessagesContent() {
           </div>
         </div>
 
-        {/* RIGHT 8 COLS: Active Chat Room */}
+        {/* RIGHT 8 COLS: Active Chat Room (Viewport-Locked, Internal Scroll Only) */}
         <div
-          className={`lg:col-span-8 bento-tile p-4 sm:p-6 flex flex-col justify-between min-h-[540px] ${
+          className={`lg:col-span-8 bento-tile p-4 sm:p-5 flex flex-col min-h-0 h-full overflow-hidden relative ${
             mobileShowChat ? 'flex' : 'hidden lg:flex'
           }`}
         >
           {activePartner ? (
             <>
-              {/* Chat Header */}
-              <div className="pb-3.5 border-b border-[#D6D6D2] flex items-center justify-between gap-3">
+              {/* Docked Chat Header */}
+              <div className="shrink-0 pb-3 border-b border-[#D6D6D2] flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0">
                   <button
                     type="button"
@@ -457,8 +608,34 @@ function MessagesContent() {
                 </span>
               </div>
 
-              {/* Message Feed */}
-              <div className="flex-1 h-[380px] sm:h-[400px] overflow-y-auto py-4 pr-1 space-y-3 exercise-scroll">
+              {/* Independently Scrollable Message Feed */}
+              <div
+                ref={messagesContainerRef}
+                onScroll={handleMessagesScroll}
+                className="flex-1 min-h-0 overflow-y-auto py-4 pr-1.5 space-y-3 exercise-scroll"
+              >
+                {hasMoreOlder && (
+                  <div className="flex justify-center pb-2">
+                    <button
+                      type="button"
+                      disabled={isLoadingOlder}
+                      onClick={loadOlderMessages}
+                      className="px-3.5 py-1.5 rounded-full bg-[#F5F5F0] hover:bg-[#EBEBE6] border border-[#D6D6D2] text-[11px] font-semibold text-[#5C5C5C] hover:text-[#333333] flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <ChevronUp className="w-3.5 h-3.5 text-[#C42126]" />
+                      <span>
+                        {isLoadingOlder
+                          ? language === 'vi'
+                            ? 'Đang tải tin cũ...'
+                            : 'Loading older...'
+                          : language === 'vi'
+                            ? 'Tải thêm 20 tin nhắn cũ'
+                            : 'Load 20 older messages'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
                 {isChatLoading ? (
                   <div className="h-full flex items-center justify-center">
                     <div className="w-7 h-7 border-2 border-[#C42126] border-t-transparent rounded-full animate-spin" />
@@ -508,11 +685,24 @@ function MessagesContent() {
                     </div>
                   ))
                 )}
-                <div ref={messagesEndRef} />
               </div>
 
-              {/* Quick Motivation Chips + Input Form */}
-              <div className="pt-3 border-t border-[#D6D6D2] space-y-2.5">
+              {/* Jump-to-latest floating pill when reading older history */}
+              {showScrollBottomPill && (
+                <div className="flex justify-center pb-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => scrollToBottom(true)}
+                    className="px-3.5 py-1 rounded-full bg-[#C42126] text-white text-[11px] font-bold shadow-sm flex items-center gap-1 cursor-pointer hover:brightness-110 transition-all"
+                  >
+                    <ArrowDown className="w-3.5 h-3.5" />
+                    <span>{language === 'vi' ? 'Tin nhắn mới' : 'New messages'}</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Docked Quick Motivation Chips + Input Form */}
+              <div className="shrink-0 pt-3 border-t border-[#D6D6D2] space-y-2.5">
                 <div className="flex flex-wrap gap-1.5">
                   {quickChips.map((chip) => (
                     <button

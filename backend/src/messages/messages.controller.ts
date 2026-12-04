@@ -1,5 +1,5 @@
-import { Body, Controller, Get, Param, Post, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { IsString } from 'class-validator';
 import { MessagesService } from './messages.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -24,12 +24,25 @@ export class MessagesController {
   }
 
   @Get('conversation/:partnerId')
-  @ApiOperation({ summary: 'Get 1-1 message history with a specific user and mark incoming messages read' })
+  @ApiOperation({
+    summary: 'Get paginated 1-1 message history or delta updates after a timestamp',
+  })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiQuery({ name: 'before', required: false, type: String })
+  @ApiQuery({ name: 'after', required: false, type: String })
   async getConversation(
     @CurrentUser('id') userId: string,
     @Param('partnerId') partnerId: string,
+    @Query('limit') limit?: string,
+    @Query('before') before?: string,
+    @Query('after') after?: string,
   ) {
-    return this.messagesService.getConversation(userId, partnerId);
+    const parsedLimit = limit ? parseInt(limit, 10) : undefined;
+    return this.messagesService.getConversation(userId, partnerId, {
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      before,
+      after,
+    });
   }
 
   @Post('send/:partnerId')
